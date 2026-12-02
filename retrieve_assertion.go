@@ -79,8 +79,10 @@ func (sp *SAMLServiceProvider) RetrieveAssertionInfo(encodedResponse string) (*A
 	nameID := subject.NameID
 	if nameID == nil {
 		assertionInfo.NameID = ""
+		assertionInfo.NameIDFormat = ""
 	} else {
 		assertionInfo.NameID = nameID.Value
+		assertionInfo.NameIDFormat = nameID.Format
 	}
 
 	//Get the actual assertion attributes

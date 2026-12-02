@@ -75,6 +75,13 @@ type SAMLServiceProvider struct {
 	AllowMissingAttributes  bool
 	Clock                   *dsig.Clock
 
+	// ClockSkew is the tolerance applied to time-based validation of
+	// assertions (the Conditions NotBefore and NotOnOrAfter bounds, and the
+	// SubjectConfirmationData NotOnOrAfter bound) to accommodate clock drift
+	// between the identity provider and this service provider. The zero value
+	// applies no tolerance.
+	ClockSkew time.Duration
+
 	// Required encryption key and default signing key.
 	// Deprecated: Use SetSPKeyStore instead of setting or reading this field.
 	SPKeyStore dsig.X509KeyStore
@@ -90,6 +97,12 @@ type SAMLServiceProvider struct {
 	// SAML document will be decompressed. If a compresed document is exceeds
 	// this size during decompression an error will be returned.
 	MaximumDecompressedBodySize int64
+
+	// MaximumXMLTokens bounds the number of XML tokens allowed in a decoded
+	// document. If 0, a default of 50000 is used. IdPs that emit very large
+	// attribute lists (e.g. group memberships with thousands of values) may
+	// need to raise this.
+	MaximumXMLTokens int64
 
 	signingContextMu sync.RWMutex
 	signingContext   *dsig.SigningContext
@@ -346,10 +359,13 @@ func (sp *SAMLServiceProvider) SigningContext() *dsig.SigningContext {
 	if signing != nil {
 		sp.signingContext, err = dsig.NewSigningContext(signing.Signer, [][]byte{signing.Cert})
 		if err != nil {
-			// Ideally this function should return the error, but updating the function signature would be backward incompatible.
-			// In practice, this error should never happen because NewSigningContext only errors when passed a nil signer, and
-			// sp.spSigningKeyStoreOverride only gets set after checking to ensure the signer is not nil.
-			panic(err)
+			// Ideally this function should return the error, but updating the function
+			// signature would be backward incompatible. Returning nil avoids the previous
+			// panic while preserving the existing API contract. In practice, this error
+			// should never happen because NewSigningContext only errors when passed a nil
+			// signer, and sp.spSigningKeyStoreOverride only gets set after checking to
+			// ensure the signer is not nil.
+			return nil
 		}
 	} else {
 		sp.signingContext = dsig.NewDefaultSigningContext(sp.GetSigningKey())
@@ -376,6 +392,7 @@ type WarningInfo struct {
 
 type AssertionInfo struct {
 	NameID                     string
+	NameIDFormat               string
 	Values                     Values
 	WarningInfo                *WarningInfo
 	SessionIndex               string

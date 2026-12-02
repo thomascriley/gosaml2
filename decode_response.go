@@ -34,6 +34,7 @@ import (
 
 const (
 	defaultMaxDecompressedResponseSize = 5 * 1024 * 1024
+	defaultMaxXMLTokens                = 50000
 )
 
 func (sp *SAMLServiceProvider) validationContext() *dsig.ValidationContext {
@@ -178,15 +179,14 @@ func (sp *SAMLServiceProvider) decryptAssertions(el *etree.Element) error {
 			return fmt.Errorf("unable to decrypt encrypted assertion: %v", derr)
 		}
 
-		doc, _, err := parseResponse(raw, sp.MaximumDecompressedBodySize)
+		doc, _, err := parseResponse(raw, sp.MaximumDecompressedBodySize, sp.MaximumXMLTokens)
 		if err != nil {
 			return fmt.Errorf("unable to create element from decrypted assertion bytes: %v", err)
 		}
 
 		// Replace the original encrypted assertion with the decrypted one.
 		if el.RemoveChild(encryptedElement) == nil {
-			// Out of an abundance of caution, make sure removed worked
-			panic("unable to remove encrypted assertion")
+			return fmt.Errorf("unable to remove encrypted assertion element")
 		}
 
 		el.AddChild(doc.Root())
@@ -204,6 +204,7 @@ func (sp *SAMLServiceProvider) validateElementSignature(el *etree.Element) (*etr
 	return sp.validationContext().Validate(el)
 }
 
+// deprecated
 func (sp *SAMLServiceProvider) validateAssertionSignatures(el *etree.Element) error {
 	signedAssertions := 0
 	unsignedAssertions := 0
@@ -232,9 +233,7 @@ func (sp *SAMLServiceProvider) validateAssertionSignatures(el *etree.Element) er
 		// Replace the original unverified Assertion with the verified one. Note that
 		// if the Response is not signed, only signed Assertions (and not the parent Response) can be trusted.
 		if el.RemoveChild(unverifiedAssertion) == nil {
-			// Out of an abundance of caution, check to make sure an Assertion was actually
-			// removed. If it wasn't a programming error has occurred.
-			panic("unable to remove assertion")
+			return fmt.Errorf("unable to remove unverified assertion element")
 		}
 
 		el.AddChild(assertion)
@@ -254,6 +253,42 @@ func (sp *SAMLServiceProvider) validateAssertionSignatures(el *etree.Element) er
 	}
 }
 
+// verifyAssertionSignaturesIfPresent iterates through assertions within a
+// signed Response and verifies any that carry their own signatures. Assertions
+// without signatures are left untouched (the Response envelope signature
+// covers them). This prevents XML wrapping attacks where assertion content is
+// tampered with inside a signed envelope.
+func (sp *SAMLServiceProvider) verifyAssertionSignaturesIfPresent(responseEl *etree.Element) error {
+	verifyAssertion := func(ctx etreeutils.NSContext, assertionEl *etree.Element) error {
+		if assertionEl.Parent() != responseEl {
+			return nil
+		}
+
+		detached, err := etreeutils.NSDetatch(ctx, assertionEl)
+		if err != nil {
+			return fmt.Errorf("unable to detach assertion for signature verification: %v", err)
+		}
+
+		verified, err := sp.validationContext().Validate(detached)
+		if err == dsig.ErrMissingSignature {
+			// No signature on this assertion — that's fine, the Response
+			// envelope signature covers it.
+			return nil
+		} else if err != nil {
+			return fmt.Errorf("assertion signature verification failed: %v", err)
+		}
+
+		// Replace the unverified assertion with the signature-verified version.
+		if responseEl.RemoveChild(assertionEl) == nil {
+			return fmt.Errorf("unable to remove unverified assertion element")
+		}
+		responseEl.AddChild(verified)
+		return nil
+	}
+
+	return etreeutils.NSFindIterate(responseEl, SAMLAssertionNamespace, AssertionTag, verifyAssertion)
+}
+
 // ValidateEncodedResponse both decodes and validates, based on SP
 // configuration, an encoded, signed response. It will also appropriately
 // decrypt a response if the assertion was encrypted
@@ -264,55 +299,140 @@ func (sp *SAMLServiceProvider) ValidateEncodedResponse(encodedResponse string) (
 	}
 
 	// Parse the raw response
-	doc, el, err := parseResponse(raw, sp.MaximumDecompressedBodySize)
+	doc, unverifiedResponse, err := parseResponse(raw, sp.MaximumDecompressedBodySize, sp.MaximumXMLTokens)
 	if err != nil {
 		return nil, err
 	}
 
 	var responseSignatureValidated bool
-	if !sp.SkipSignatureValidation {
-		el, err = sp.validateElementSignature(el)
-		if err == dsig.ErrMissingSignature {
-			// Unfortunately we just blew away our Response
-			el = doc.Root()
-		} else if err != nil {
-			return nil, err
-		} else if el == nil {
-			return nil, fmt.Errorf("missing transformed response")
-		} else {
-			responseSignatureValidated = true
+	// storing our final response to return back
+	decodedResponse := &types.Response{}
+	// user has decided to skip signature verification
+	// just unmarshal the untrusted el
+
+	if sp.SkipSignatureValidation {
+		err = xmlUnmarshalElement(unverifiedResponse, decodedResponse)
+		if err != nil {
+			return nil, fmt.Errorf("unable to unmarshal response: %v", err)
 		}
+
+		decodedResponse.SignatureValidated = false
+		err := sp.Validate(decodedResponse)
+		if err != nil {
+			return nil, err
+		}
+		return decodedResponse, nil
 	}
 
-	err = sp.decryptAssertions(el)
+	// first get SignedResponse, if any
+	signedResponseEl, err := sp.validateElementSignature(unverifiedResponse)
+
+	// continue for unsigned Response, maybe individual Assertions are still signed
+	if err == dsig.ErrMissingSignature {
+		// Unfortunately we just blew away our Response
+		unverifiedResponse = doc.Root()
+	} else if err != nil {
+		return nil, err
+	} else if signedResponseEl == nil {
+		return nil, fmt.Errorf("missing transformed response")
+	} else {
+		// good case, no errors when verifying signature
+		// 1. Response is signed
+		// optionally decrypt each assertion
+		err = sp.decryptAssertions(signedResponseEl)
+		if err != nil {
+			return nil, err
+		}
+
+		// Even though the Response envelope is signed, verify assertion
+		// signatures when present. This prevents XML wrapping attacks
+		// where an attacker tampers with assertion content within a
+		// signed envelope.
+		err = sp.verifyAssertionSignaturesIfPresent(signedResponseEl)
+		if err != nil {
+			return nil, err
+		}
+
+		responseSignatureValidated = true
+
+		err = xmlUnmarshalElement(signedResponseEl, decodedResponse)
+		if err != nil {
+			return nil, fmt.Errorf("unable to unmarshal response: %v", err)
+		}
+		decodedResponse.SignatureValidated = responseSignatureValidated
+
+		err := sp.Validate(decodedResponse)
+		if err != nil {
+			return nil, err
+		}
+		return decodedResponse, nil
+	}
+
+	// now we have a tricky case,
+	// unsigned response but have some signed Assertions
+	// unmarshal into decodedResponse,
+
+	err = xmlUnmarshalElement(unverifiedResponse, decodedResponse)
 	if err != nil {
 		return nil, err
 	}
 
-	var assertionSignaturesValidated bool
-	if !sp.SkipSignatureValidation {
-		err = sp.validateAssertionSignatures(el)
-		if err == dsig.ErrMissingSignature {
-			if !responseSignatureValidated {
-				return nil, fmt.Errorf("response and/or assertions must be signed")
-			}
-		} else if err != nil {
-			return nil, err
-		} else {
-			assertionSignaturesValidated = true
-		}
+	// keep in mind anything inside the Response is technically untrusted
+	// however, we have to keep the relevant details such as StatusCode
+	// We reset the underlying assertions & encrypted assertions to []
+
+	decodedResponse.SignatureValidated = false
+	decodedResponse.Assertions = []types.Assertion{}
+	decodedResponse.EncryptedAssertions = []types.EncryptedAssertion{}
+
+	// first decrypt all assertions
+	err = sp.decryptAssertions(unverifiedResponse)
+	if err != nil {
+		return nil, err
 	}
 
-	decodedResponse := &types.Response{}
-	err = xmlUnmarshalElement(el, decodedResponse)
-	if err != nil {
-		return nil, fmt.Errorf("unable to unmarshal response: %v", err)
-	}
-	decodedResponse.SignatureValidated = responseSignatureValidated
-	if assertionSignaturesValidated {
-		for idx := 0; idx < len(decodedResponse.Assertions); idx++ {
-			decodedResponse.Assertions[idx].SignatureValidated = true
+	// iterate through each Assertion inside our etree unverifiedResponse
+	addSignedAssertion := func(ctx etreeutils.NSContext, unverifiedAssertion *etree.Element) error {
+		parent := unverifiedAssertion.Parent()
+		if parent == nil {
+			return fmt.Errorf("parent is nil")
 		}
+		if parent != unverifiedResponse {
+			return fmt.Errorf("found assertion with unexpected parent element: %s", unverifiedAssertion.Parent().Tag)
+		}
+
+		detached, err := etreeutils.NSDetatch(ctx, unverifiedAssertion) // make a detached copy
+		if err != nil {
+			return fmt.Errorf("unable to detach unverified assertion: %v", err)
+		}
+
+		// signedAssertion after checking for errors
+		signedAssertion, err := sp.validationContext().Validate(detached)
+
+		if err != nil {
+			return err // return any errors including unsignedAssertions
+		}
+
+		decodedAssertion := &types.Assertion{}
+
+		err = xmlUnmarshalElement(signedAssertion, decodedAssertion)
+		if err != nil {
+			return fmt.Errorf("unable to unmarshal assertion: %v", err)
+		}
+
+		decodedAssertion.SignatureValidated = true
+
+		// now add it to decodedResponse
+		decodedResponse.Assertions = append(decodedResponse.Assertions, *decodedAssertion)
+
+		return nil
+	}
+
+	// iterate through each Assertion through our unverified Response
+	// our decodedResponse contains a empty list of Assertions
+	// throughout iteration, we will add signed assertions to the decodedResponse
+	if err := etreeutils.NSFindIterate(unverifiedResponse, SAMLAssertionNamespace, AssertionTag, addSignedAssertion); err != nil {
+		return nil, err
 	}
 
 	err = sp.Validate(decodedResponse)
@@ -335,6 +455,10 @@ func DecodeUnverifiedBaseResponse(encodedResponse string) (*types.UnverifiedBase
 	var response *types.UnverifiedBaseResponse
 
 	err = maybeDeflate(raw, defaultMaxDecompressedResponseSize, func(maybeXML []byte) error {
+		if bound := 3*int64(bytes.Count(maybeXML, []byte("<"))) + 1; bound > defaultMaxXMLTokens {
+			return fmt.Errorf("document contains too many XML tokens: upper bound %d exceeds maximum of %d", bound, defaultMaxXMLTokens)
+		}
+
 		response = &types.UnverifiedBaseResponse{}
 		return xml.Unmarshal(maybeXML, response)
 	})
@@ -374,11 +498,19 @@ func maybeDeflate(data []byte, maxSize int64, decoder func([]byte) error) error 
 }
 
 // parseResponse is a helper function that was refactored out so that the XML parsing behavior can be isolated and unit tested
-func parseResponse(xml []byte, maxSize int64) (*etree.Document, *etree.Element, error) {
+func parseResponse(xml []byte, maxSize int64, maxTokens int64) (*etree.Document, *etree.Element, error) {
 	var doc *etree.Document
 	var rawXML []byte
 
+	if maxTokens == 0 {
+		maxTokens = defaultMaxXMLTokens
+	}
+
 	err := maybeDeflate(xml, maxSize, func(xml []byte) error {
+		if bound := 3*int64(bytes.Count(xml, []byte("<"))) + 1; bound > maxTokens {
+			return fmt.Errorf("document contains too many XML tokens: upper bound %d exceeds maximum of %d", bound, maxTokens)
+		}
+
 		doc = etree.NewDocument()
 		rawXML = xml
 		return doc.ReadFromBytes(xml)
@@ -411,6 +543,10 @@ func DecodeUnverifiedLogoutResponse(encodedResponse string) (*types.LogoutRespon
 	var response *types.LogoutResponse
 
 	err = maybeDeflate(raw, defaultMaxDecompressedResponseSize, func(maybeXML []byte) error {
+		if bound := 3*int64(bytes.Count(maybeXML, []byte("<"))) + 1; bound > defaultMaxXMLTokens {
+			return fmt.Errorf("document contains too many XML tokens: upper bound %d exceeds maximum of %d", bound, defaultMaxXMLTokens)
+		}
+
 		response = &types.LogoutResponse{}
 		return xml.Unmarshal(maybeXML, response)
 	})
@@ -428,7 +564,7 @@ func (sp *SAMLServiceProvider) ValidateEncodedLogoutResponsePOST(encodedResponse
 	}
 
 	// Parse the raw response
-	doc, el, err := parseResponse(raw, sp.MaximumDecompressedBodySize)
+	_, el, err := parseResponse(raw, sp.MaximumDecompressedBodySize, sp.MaximumXMLTokens)
 	if err != nil {
 		return nil, err
 	}
@@ -437,8 +573,7 @@ func (sp *SAMLServiceProvider) ValidateEncodedLogoutResponsePOST(encodedResponse
 	if !sp.SkipSignatureValidation {
 		el, err = sp.validateElementSignature(el)
 		if err == dsig.ErrMissingSignature {
-			// Unfortunately we just blew away our Response
-			el = doc.Root()
+			return nil, fmt.Errorf("logout response is not signed")
 		} else if err != nil {
 			return nil, err
 		} else if el == nil {
